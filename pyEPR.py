@@ -1153,9 +1153,10 @@ class MainFrame(wx.Frame):
 
         with wx.FileDialog(self,
             message="Select a file to load",
-            wildcard="All supported files (*.csv;*.dsc;*.dta)|*.csv;*.dsc;*.dta|Bruker DSC/DTA (*.dsc;*.dta)|*.dsc;*.dta|CSV files (*.csv)|*.csv|All files (*.*)|*.*",
+            wildcard="All supported files (*.csv;*.dsc;*.dta)|*.csv;*.dsc;*.dta;*.CSV;*.DSC;*.DTA|Bruker DSC/DTA (*.dsc;*.dta)|*.dsc;*.dta;*.DSC;*.DTA|CSV files (*.csv)|*.csv;*.CSV|All files (*.*)|*.*",
             defaultDir=self.currentPath,
             style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST) as dlg:
+            # Upper-case patterns as well: Bruker writes .DSC/.DTA, and the Linux file dialog matches case
     
             if dlg.ShowModal() == wx.ID_OK:
                 file_path = dlg.GetPath()

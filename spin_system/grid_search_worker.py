@@ -206,9 +206,9 @@ def dataset_records(active_data, region_cache):
 class SimStore:
     """Every grid point's simulations in one shared block.
 
-    The total is known before a scan starts -- n1*n2 points by the summed
+    The total is known before a scan starts -- every grid point by the summed
     region size of every dataset -- so the block is allocated once and each
-    (i, j, k) owns a fixed, disjoint slice. Workers write straight into their
+    (grid index, k) owns a fixed, disjoint slice. Workers write straight into their
     slice: nothing is pickled, nothing is copied through a pipe, nothing
     touches the disk, and no two points ever contend for the same bytes.
 
@@ -221,19 +221,19 @@ class SimStore:
     """
 
     # Display data only: these arrays feed the residual maps, while the fit
-    # itself is already reduced to SumSqRes/n by the time one is stored.
+    # itself is already reduced to (deviance, n) by the time one is stored.
     DTYPE = np.float32
 
-    def __init__(self, shapes, n1, n2, name=None):
+    def __init__(self, shapes, grid_shape, name=None):
         self.shapes = [tuple(int(v) for v in s) for s in shapes]
         self.sizes = [int(np.prod(s)) for s in self.shapes]
         self.offsets = [0]
         for size in self.sizes:
             self.offsets.append(self.offsets[-1] + size)
         self.stride = self.offsets[-1]          # floats per grid point
-        self.n1, self.n2 = int(n1), int(n2)
+        self.grid_shape = tuple(int(n) for n in grid_shape)   # points along each scanned parameter
 
-        count = self.n1 * self.n2 * self.stride
+        count = int(np.prod(self.grid_shape)) * self.stride
         self.nbytes = count * np.dtype(self.DTYPE).itemsize
         if name is None:
             # size=0 is rejected, and a scan with no region to store is not
@@ -251,20 +251,20 @@ class SimStore:
     def layout(self):
         """Everything a worker needs to attach to this block, as a dict that
         feeds straight back into the constructor."""
-        return {'shapes': self.shapes, 'n1': self.n1, 'n2': self.n2,
+        return {'shapes': self.shapes, 'grid_shape': self.grid_shape,
                 'name': self.shm.name}
 
-    def view(self, i, j, k):
-        """Dataset k's slice at grid point (i, j), as a live array."""
-        base = (i * self.n2 + j) * self.stride + self.offsets[k]
+    def view(self, idx, k):
+        """Dataset k's slice at grid point idx (one index per scanned parameter), as a live array."""
+        base = int(np.ravel_multi_index(idx, self.grid_shape)) * self.stride + self.offsets[k]
         return self.flat[base:base + self.sizes[k]].reshape(self.shapes[k])
 
-    def note(self, i, j, present):
+    def note(self, idx, present):
         """Record which datasets a worker actually wrote at this point. The
         block itself carries no presence flag, and reading a slice nobody
         wrote would hand back zeros as if they were a simulation."""
         if any(present):
-            self._present[(i, j)] = tuple(present)
+            self._present[tuple(idx)] = tuple(present)
 
     def get(self, key, default=None):
         """Copies, not views: the residual code is free to work in place, and
@@ -274,8 +274,7 @@ class SimStore:
         present = self._present.get(key)
         if present is None:
             return default
-        i, j = key
-        return [self.view(i, j, k).copy() if p else None
+        return [self.view(key, k).copy() if p else None
                 for k, p in enumerate(present)]
 
     def keys(self):
@@ -336,11 +335,11 @@ class SimStore:
 # ---------------------------------------------------------------------------
 # One grid point
 # ---------------------------------------------------------------------------
-def run_gridpoint(hs, Sys, exp_template, opt_template, records, error_log=None,
-                  sim_store=None, stats_out=None):
-    total_SumSqRes = 0.0
+def run_gridpoint(hs, Sys, exp_template, opt_template, records, criterion=mf.FIT_DEFAULT,
+                  error_log=None, sim_store=None, stats_out=None):
+    total_score = 0.0    # the criterion's own sum: squares, or -2 ln L
     total_n = 0
-    norm_acc = 0.0    # sum of N_k * (SumSqRes_k / null_k)
+    norm_acc = 0.0    # sum of N_k * (L_null/L)^(2/N_k)
     hs.Sys = Sys
     try:
         hs.preCompute()
@@ -392,27 +391,26 @@ def run_gridpoint(hs, Sys, exp_template, opt_template, records, error_log=None,
         if hs.Spectrum is None:
             continue
 
-        # Calculate RMSD
-        mask = region['mask']
-        exp_region = region['exp']
-        offset = region['offset']
-
+        # Score the fit; 'sigma' is the measured bed height
         sim_on_exp = mf.adaptSim(region['x'], region['y'], hs.Spectrum, hs.X, hs.Y)
-        SumSqRes, n, scaled_sim = mf.calcSSR(exp_region, sim_on_exp, mask, offset)
+        deviance, null_deviance, score, n, model = mf.calcFit(
+            region['exp'], sim_on_exp, region['mask'], criterion, region['sigma'])
 
         if n > 0:
-            total_SumSqRes += SumSqRes
+            total_score += score
             total_n += n
             if sim_store is not None:
-                sim_store[k] = scaled_sim
+                sim_store[k] = model
             if stats_out is not None:
-                stats_out[k] = (SumSqRes, n)
-            norm_acc += n * (SumSqRes / region['null'])
+                stats_out[k] = (deviance, n)
+            # (L_null/L)^(2/N); equals SSR/SSR_null for the sums of squares
+            norm_acc += n * np.exp((deviance - null_deviance) / n)
 
     if total_n == 0:
         return np.nan, 0, np.nan
     rmsd_norm = float(np.sqrt(norm_acc / total_n))
-    rmsd = float(np.sqrt(total_SumSqRes / total_n))
+    rmsd = total_score / total_n
+    rmsd = float(np.sqrt(rmsd) if mf.FIT_CRITERIA[criterion]['score_root'] else rmsd)
     # total_n - number of points accross all datasets
     return rmsd, total_n, rmsd_norm
 
@@ -455,7 +453,7 @@ def run_point(task):
     is nothing to synchronise. Errors come back as a small {message: count}
     dict for the coordinator to merge and print.
     """
-    i, j, v1, v2 = task
+    idx, values = task
     hs = _CTX['hs']
     records = _CTX['records']
     store_dir = _CTX.get('store_dir')
@@ -463,7 +461,7 @@ def run_point(task):
 
     sys_dict = copy.deepcopy(_CTX['sys_template'])
     variable_values = dict(_CTX['base_variable_values'])
-    for p, v in ((_CTX['param1'], v1), (_CTX['param2'], v2)):
+    for p, v in zip(_CTX['params'], values):
         if p.get('kind', 'sysleaf') == 'funcvar':
             variable_values[p['key']] = v
         else:
@@ -486,6 +484,7 @@ def run_point(task):
         try:
             t_rmsd, t_total_n, t_rmsd_norm = run_gridpoint(
                 hs, Sys, _CTX['exp_template'], _CTX['opt_template'], records,
+                criterion=_CTX.get('criterion', mf.FIT_DEFAULT),
                 error_log=error_log, sim_store=slot, stats_out=stats)
         except Exception as e:
             log_gridpoint_error(error_log, "run_point->run_gridpoint", e)
@@ -499,9 +498,9 @@ def run_point(task):
                 continue
             try:
                 # float64 -> float32 happens on assignment into the view
-                block.view(i, j, k)[...] = sim
+                block.view(idx, k)[...] = sim
                 present[k] = True
             except Exception as e:
                 log_gridpoint_error(error_log, "run_point->store", e)
 
-    return (i, j, t_rmsd, t_total_n, t_rmsd_norm, stats, present, error_log)
+    return (idx, t_rmsd, t_total_n, t_rmsd_norm, stats, present, error_log)

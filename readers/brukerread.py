@@ -24,6 +24,22 @@ def safeget(dct, key, default):
 def isfield(dct, key):
     return key in dct
 
+def find_file(filename):
+    """The existing file named like filename but with its extension in any case (.DTA, .dta, ...); filename itself if none exists."""
+    # Bruker writes upper-case extensions, and on Linux a name built with '.dta' does not find '.DTA'
+    if os.path.isfile(filename):
+        return filename
+    folder, name = os.path.split(filename)
+    stem = os.path.splitext(name)[0]
+    try:
+        entries = os.listdir(folder or '.')
+    except OSError:
+        return filename
+    for entry in entries:
+        if os.path.splitext(entry)[0] == stem and entry.lower() == name.lower():
+            return os.path.join(folder, entry)
+    return filename
+
 # --------------------------------------------------------------------------- #
 # Parsing the .dsc / .par text files
 # --------------------------------------------------------------------------- #
@@ -35,8 +51,9 @@ def parse_dsc(filename):
     Comments (lines starting with # or ! ) and empty lines are ignored.
     Returns a dictionary of key/value pairs (both strings).
     """
+    filename = find_file(filename)
     if not os.path.isfile(filename):
-        raise IOError(f"File not found: {file_path}")
+        raise IOError(f"File not found: {filename}")
 
     # 2ï¸â£  Load the entire file in one go
     with open(filename, "r", encoding="utf-8", errors="ignore") as fh:
@@ -436,11 +453,11 @@ def brukerread(filename, return_ax=False, return_dsc=False):
     ext = ext.lower()
 
     if ext in ('.dsc', '.dta'):
-        fname = ppath+'.dta'
-        dscname = ppath+'.dsc'
+        fname = find_file(ppath+'.dta')
+        dscname = find_file(ppath+'.dsc')
     elif ext in ('.par', '.spc'):
-        fname = ppath+'.spc'
-        dscname = ppath+'.par'
+        fname = find_file(ppath+'.spc')
+        dscname = find_file(ppath+'.par')
     else:
         raise ValueError(f'Unsupported file extension: {ext}')
 
@@ -496,7 +513,7 @@ def brukerread(filename, return_ax=False, return_dsc=False):
             axtype = dsc[typ_key]
             if axtype == 'IGD':
                 # the companion axis file sits beside the .DTA, named <stem>.XGF / <stem>.YGF
-                gf_file = f'{ppath}.{typ}GF'
+                gf_file = find_file(f'{ppath}.{typ}GF')
                 try:
                     with open(gf_file, 'rb') as f:
                         # The GF files contain 64‑bit floats (float64)

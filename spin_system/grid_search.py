@@ -1,5 +1,5 @@
 """
-2D grid-search / fitness-mapping window for pyHYSCORE.
+1D, 2D and 3D grid-search / fitness-mapping window for pyHYSCORE.
 
 """
 import copy
@@ -16,16 +16,26 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_wxagg import FigureCanvasWxAgg
 #import matplotlib.cm as cm
 import matplotlib.pyplot as plt
+import matplotlib.colors
+import matplotlib.cm
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+from mpl_toolkits.mplot3d import proj3d
 
-from scipy.interpolate import RegularGridInterpolator, RectBivariateSpline
+from scipy.interpolate import RegularGridInterpolator, RectBivariateSpline, make_interp_spline
 from scipy import stats
 from scipy.special import ndtri
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 from spin_system.SysPar import sysPar, expPar
 from spin_system.hyscore_sim import optHYSCORE, HYSCOREsim
 from theme.colormap_editor import ColormapEditorDialog
 from spin_system import sys_functions as sysfun
 from spin_system import grid_search_worker as gsw
+from spin_system import mathfunctions as mf
 from theme import theme
 from theme.theme import PillButton
 
@@ -55,13 +65,6 @@ class HeatmapPanel(wx.Panel):
         # self.ax.set_facecolor(
         #     theme.theme_colors()["ctrl_bg"]
         # )
-        # figure.colorbar(im, ax=self.ax) shrinks self.ax's position to make
-        # room for the colorbar, and that shrink sticks around after
-        # ax.clear() (clear() wipes content, not geometry) -- so redrawing
-        # repeatedly (e.g. every time the interpolation/CI dropdown changes)
-        # would make the axes shrink a little more each time unless we put
-        # it back to this original position first.
-        self._ax_home_position = self.ax.get_position().frozen()
         theme.style_figure(self.figure, [self.ax])
         self.canvas = FigureCanvasWxAgg(self, -1, self.figure)
         self.toolbar = theme.ThemedNavigationToolbar(self.canvas)
@@ -77,12 +80,8 @@ class HeatmapPanel(wx.Panel):
         self._redraw_debouncer = theme.CanvasRedrawDebouncer(self.canvas)
         self.Bind(wx.EVT_SIZE, self._redraw_debouncer.on_size)
 
-        self.results = None
-        self.grid1 = None
-        self.grid2 = None
-        self.label1 = ''
-        self.label2 = ''
-        self.value_label = 'RMSD'
+        # axes -> what it shows: kind, scanned-parameter indices, grids, values, value label
+        self.panels = {}
         self.cmap = plt.get_cmap('viridis')
         self.im = None
         self.cbar = None
@@ -92,6 +91,8 @@ class HeatmapPanel(wx.Panel):
         self.on_doubleclick_callback = None
         self.canvas.mpl_connect('motion_notify_event', self.on_move)
         self.canvas.mpl_connect('button_press_event', self.on_click)
+        self.canvas.mpl_connect('button_release_event', self.on_release)
+        self.canvas.mpl_connect('pick_event', self.on_pick)
 
     def set_colormap(self, cmap):
         self.cmap = cmap
@@ -106,39 +107,26 @@ class HeatmapPanel(wx.Panel):
                 pass
             self.canvas.draw_idle()
 
+    def _reset_figure(self, projection=None):
+        """Start from an empty figure holding one axes, flat or ('3d') rotatable."""
+        # Clearing the whole figure also drops the old colorbar, so the axes cannot creep smaller on every redraw.
+        self.figure.clear()
+        self.cbar = None
+        self.im = None
+        self.panels = {}
+        self.ax = self.figure.add_subplot(111, projection=projection)
+        theme.style_figure(self.figure, [self.ax])
+        return self.ax
+
     def show_results(self, results, grid1, grid2, label1, label2,
                      contour_levels=None, raw_points=None, subtitle="",
                      background_levels=None, half_width=None,
                      as_contours=False, rmsd_contour_width=1.2,
                      value_label="RMSD", best_value=None, map_title=None,
                      bg_contour_color='white', bg_contour_width=0.5,
-                     grid_lines=True, mark_residual=None, mark_loaded=None):
-        self.results = results
-        self.grid1 = grid1
-        self.grid2 = grid2
-        self.label1 = label1
-        self.label2 = label2
-        self.value_label = value_label
-
-        # Remove the *old* colorbar before clearing/replacing the old image
-        # (self.im) -- Colorbar.remove() needs its mappable's `.axes` to
-        # still be valid to restore the main axes' position/subplotspec.
-        # ax.clear() detaches the old image from the axes (setting its
-        # .axes to None), so doing this after clear() made remove() raise
-        # partway through and silently swallow the error (caught below),
-        # leaving the axes position never restored -- which is exactly why
-        # the plot kept shrinking a little more on every redraw (e.g. every
-        # time the interpolation/CI-method dropdown was changed).
-        if self.cbar is not None:
-            try:
-                self.cbar.remove()
-            except Exception:
-                pass
-        self.ax.set_position(self._ax_home_position)
-        self.ax.clear()
-        theme.style_figure(self.figure, [self.ax])
-
-        #extent = [grid1[0], grid1[-1], grid2[0], grid2[-1]]
+                     grid_lines=True, mark_residual=None, mark_loaded=None, axes=(0, 1)):
+        """A fitness map of two parameters filling the panel, with its colorbar."""
+        ax = self._reset_figure()
         ax_fg = theme.theme_colors()["ax_fg"]
         blevels = sorted({lvl for lvl in (background_levels or [])
                           if np.isfinite(lvl)})
@@ -149,11 +137,9 @@ class HeatmapPanel(wx.Panel):
         drew_contours = False
         if as_contours and blevels:
             try:
-                self.im = self.ax.contour(grid1, grid2, results.T, levels=blevels,
-                                           cmap=self.cmap,
-                                           linewidths=rmsd_contour_width)
-                self.ax.set_xlim(grid1[0], grid1[-1])
-                self.ax.set_ylim(grid2[0], grid2[-1])
+                self.im = ax.contour(grid1, grid2, results.T, levels=blevels,
+                                cmap=self.cmap,
+                                linewidths=rmsd_contour_width)
                 drew_contours = True
             except Exception:
                 drew_contours = False
@@ -162,24 +148,17 @@ class HeatmapPanel(wx.Panel):
             dy = (grid2[-1] - grid2[0]) / (len(grid2) - 1) if len(grid2) > 1 else 1.0
             extent = [grid1[0] - dx/2, grid1[-1] + dx/2,
                       grid2[0] - dy/2, grid2[-1] + dy/2]
-            self.im = self.ax.imshow(results.T, extent=extent, origin='lower',
-                                      aspect='auto', cmap=self.cmap,
-                                      interpolation='nearest')
+            self.im = ax.imshow(results.T, extent=extent, origin='lower',
+                           aspect='auto', cmap=self.cmap,
+                           interpolation='nearest')
 
         # Overlays are drawn on top of the colormap in image mode (white
         # reads against any colormap) but on top of the plain axes
         # background in contour mode, where white would be invisible.
         overlay_color = ax_fg if drew_contours else 'white'
 
-        self.ax.set_xlabel(label1)
-        self.ax.set_ylabel(label2)
-        self.ax.set_title((map_title or f'{value_label} fitness map')
-                          + (f'  ({subtitle})' if subtitle else ''))
-
-        self.cbar = self.figure.colorbar(self.im, ax=self.ax)
-        self.cbar.set_label(value_label)
-        self.cbar.ax.yaxis.label.set_color(ax_fg)
-        self.cbar.ax.tick_params(colors=ax_fg)
+        ax.set_xlabel(label1)
+        ax.set_ylabel(label2)
 
         if raw_points is not None:
             rg1, rg2 = raw_points
@@ -188,22 +167,22 @@ class HeatmapPanel(wx.Panel):
             # obvious how coarse the scan underneath the smooth interpolated
             # surface really is.
             if grid_lines:
-                self.ax.vlines(rg1, grid2[0], grid2[-1], colors=overlay_color,
-                               linewidths=0.5, alpha=0.4, linestyles=':', zorder=2)
-                self.ax.hlines(rg2, grid1[0], grid1[-1], colors=overlay_color,
-                               linewidths=0.5, alpha=0.4, linestyles=':', zorder=2)
+                ax.vlines(rg1, grid2[0], grid2[-1], colors=overlay_color,
+                          linewidths=0.5, alpha=0.4, linestyles=':', zorder=2)
+                ax.hlines(rg2, grid1[0], grid1[-1], colors=overlay_color,
+                          linewidths=0.5, alpha=0.4, linestyles=':', zorder=2)
             gx, gy = np.meshgrid(rg1, rg2, indexing='ij')
-            self.ax.plot(gx.ravel(), gy.ravel(), '.', color=overlay_color,
-                         markersize=2, alpha=0.35, zorder=3)
+            ax.plot(gx.ravel(), gy.ravel(), '.', color=overlay_color,
+                    markersize=2, alpha=0.35, zorder=3)
 
         # In contour mode these thin reference lines *are* the display, so
         # drawing them again underneath would only double up.
         if blevels and not drew_contours:
             try:
-                self.ax.contour(grid1, grid2, results.T, levels=blevels,
-                                colors=bg_contour_color,
-                                linewidths=bg_contour_width,
-                                linestyles='-', alpha=0.35, zorder=3)
+                ax.contour(grid1, grid2, results.T, levels=blevels,
+                           colors=bg_contour_color,
+                           linewidths=bg_contour_width,
+                           linestyles='-', alpha=0.35, zorder=3)
             except Exception:
                 pass
 
@@ -211,24 +190,24 @@ class HeatmapPanel(wx.Panel):
             levels = sorted({lvl for lvl, _lbl in contour_levels if np.isfinite(lvl)})
             if levels:
                 try:
-                    cs = self.ax.contour(grid1, grid2, results.T, levels=levels,
-                                         colors=overlay_color, linewidths=1.6,
-                                         linestyles='--', alpha=0.95, zorder=4)
+                    cs = ax.contour(grid1, grid2, results.T, levels=levels,
+                                    colors=overlay_color, linewidths=1.6,
+                                    linestyles='--', alpha=0.95, zorder=4)
 
                     def _fmt(v, _pairs=contour_levels):
                         for lvl, lbl in _pairs:
                             if abs(v - lvl) < 1e-9 * max(1.0, abs(lvl)):
                                 return lbl
                         return f"{v:.3g}"
-                    self.ax.clabel(cs, fmt=_fmt, fontsize='x-small',
-                                   colors=overlay_color)
+                    ax.clabel(cs, fmt=_fmt, fontsize='x-small',
+                              colors=overlay_color)
                 except Exception:
                     pass
 
         if best_value is not None:
-            self.ax.plot(best_value[0], best_value[1], marker='*', markersize=16,
-                     markeredgecolor='k', markerfacecolor='white',
-                     linestyle='none', label='best fit', zorder=5)
+            ax.plot(best_value[0], best_value[1], marker='*', markersize=16,
+                    markeredgecolor='k', markerfacecolor='white',
+                    linestyle='none', label='best fit', zorder=5)
 
             # text = (f"Best: ")
             # best_ci1 = (f"")
@@ -258,21 +237,21 @@ class HeatmapPanel(wx.Panel):
         # who reads the two colours as similar.
         marked = False
         if mark_residual is not None:
-            self.ax.plot(mark_residual[0], mark_residual[1], marker='o',
-                         markersize=11, markerfacecolor='none',
-                         markeredgecolor='#00e5ff', markeredgewidth=2.0,
-                         linestyle='none', label='residuals shown', zorder=6)
+            ax.plot(mark_residual[0], mark_residual[1], marker='o',
+                    markersize=11, markerfacecolor='none',
+                    markeredgecolor='#00e5ff', markeredgewidth=2.0,
+                    linestyle='none', label='residuals shown', zorder=6)
             marked = True
         if mark_loaded is not None:
-            self.ax.plot(mark_loaded[0], mark_loaded[1], marker='D',
-                         markersize=10, markerfacecolor='none',
-                         markeredgecolor='#ff9800', markeredgewidth=2.0,
-                         linestyle='none', label='current Sys', zorder=6)
+            ax.plot(mark_loaded[0], mark_loaded[1], marker='D',
+                    markersize=10, markerfacecolor='none',
+                    markeredgecolor='#ff9800', markeredgewidth=2.0,
+                    linestyle='none', label='current Sys', zorder=6)
             marked = True
         if marked:
-            leg = self.ax.legend(loc='upper left', fontsize='xx-small',
-                                 framealpha=0.65, handlelength=1.2,
-                                 borderpad=0.4, labelspacing=0.3)
+            leg = ax.legend(loc='upper left', fontsize='xx-small',
+                            framealpha=0.65, handlelength=1.2,
+                            borderpad=0.4, labelspacing=0.3)
             leg.set_zorder(7)
             for text in leg.get_texts():
                 text.set_color('black')
@@ -281,49 +260,227 @@ class HeatmapPanel(wx.Panel):
         # markers, the coarse-point dots, the grid rules -- goes through
         # ax.plot and so feeds the autoscaler; without this a single stray
         # point anywhere off-grid silently rescales the whole map.
-        self.ax.set_xlim(grid1[0], grid1[-1])
-        self.ax.set_ylim(grid2[0], grid2[-1])
-
+        ax.set_xlim(grid1[0], grid1[-1])
+        ax.set_ylim(grid2[0], grid2[-1])
+        self.panels[ax] = {'kind': 'map', 'axes': tuple(axes), 'grids': (grid1, grid2),
+                           'vals': results, 'value_label': value_label}
+        ax.set_title((map_title or f'{value_label} fitness map')
+                     + (f'  ({subtitle})' if subtitle else ''))
+        self.cbar = self.figure.colorbar(self.im, ax=ax)
+        self.cbar.set_label(value_label)
+        self.cbar.ax.yaxis.label.set_color(ax_fg)
+        self.cbar.ax.tick_params(colors=ax_fg)
         self.figure.tight_layout()
         self.canvas.draw_idle()
 
-    def _nearest_index(self, x, y):
-        if self.grid1 is None or self.grid2 is None:
-            return None
-        i = int(np.argmin(np.abs(self.grid1 - x)))
-        j = int(np.argmin(np.abs(self.grid2 - y)))
-        return i, j
+    def show_curve(self, results, grid, label, subtitle="", value_label="RMSD",
+                   contour_levels=None, raw_points=None, best_value=None,
+                   mark_residual=None, mark_loaded=None, axes=(0,)):
+        """A fitness curve against a single parameter filling the panel (one-parameter scans)."""
+        ax = self._reset_figure()
+        accent = theme.theme_colors()["accent"]
+        ax_fg = theme.theme_colors()["ax_fg"]
+        ax.plot(grid, results, color=accent, linewidth=1.6, zorder=3)
+        # Dots on the curve at the scanned values, which are the points actually simulated
+        if raw_points is not None:
+            ax.plot(raw_points, np.interp(raw_points, grid, results), '.',
+                    color=ax_fg, markersize=4, alpha=0.6, zorder=4)
+        for lvl, lbl in (contour_levels or []):
+            if np.isfinite(lvl):
+                ax.axhline(lvl, color=ax_fg, linewidth=1.2, linestyle='--', alpha=0.8, zorder=2)
+                ax.annotate(lbl, (grid[-1], lvl), xytext=(-2, 2), textcoords='offset points',
+                            ha='right', va='bottom', fontsize='x-small', color=ax_fg)
+        marked = False
+        for pt, style in ((best_value, dict(marker='*', markersize=14, markeredgecolor='k',
+                                            markerfacecolor='white', label='best fit')),
+                          (mark_residual, dict(marker='o', markersize=10, markerfacecolor='none',
+                                               markeredgecolor='#00e5ff', markeredgewidth=2.0,
+                                               label='residuals shown')),
+                          (mark_loaded, dict(marker='D', markersize=9, markerfacecolor='none',
+                                             markeredgecolor='#ff9800', markeredgewidth=2.0,
+                                             label='current Sys'))):
+            if pt is not None:
+                ax.plot(pt[0], np.interp(pt[0], grid, results), linestyle='none', zorder=5, **style)
+                marked = marked or style['label'] != 'best fit'
+        if marked:
+            leg = ax.legend(loc='upper left', fontsize='xx-small', framealpha=0.65,
+                            handlelength=1.2, borderpad=0.4, labelspacing=0.3)
+            for text in leg.get_texts():
+                text.set_color('black')
+        ax.set_xlabel(label)
+        ax.set_ylabel(value_label)
+        ax.set_xlim(grid[0], grid[-1])
+        self.panels[ax] = {'kind': 'curve', 'axes': tuple(axes), 'grids': (grid,),
+                           'vals': results, 'value_label': value_label}
+        ax.set_title(f'{value_label} fitness curve' + (f'  ({subtitle})' if subtitle else ''))
+        self.figure.tight_layout()
+        self.canvas.draw_idle()
+
+    def show_volume(self, results, grids, labels, level, lower_is_better, subtitle="",
+                    value_label="RMSD", best_value=None, mark_residual=None, mark_loaded=None,
+                    raw_points=None):
+        """Three-parameter scans: the surface enclosing every point better than level, rotatable, with the level marked on a colorbar."""
+        ax = self._reset_figure('3d')
+        ax_fg = theme.theme_colors()["ax_fg"]
+        finite = results[np.isfinite(results)]
+        vmin, vmax = (float(finite.min()), float(finite.max())) if finite.size else (0.0, 1.0)
+        norm = matplotlib.colors.Normalize(vmin, vmax)
+        colour = self.cmap(norm(level))
+
+        # Redraw time grows with the triangle count, so a large surface is rebuilt from every second (third, ...) point
+        for stride in (1, 2, 3, 4):
+            keep = [np.unique(np.r_[0:len(g):stride, len(g) - 1]) for g in grids]
+            sub = results[np.ix_(*keep)]
+            sub_grids = [g[k] for g, k in zip(grids, keep)]
+            # Inside means better than the level; failed points count as outside
+            f = (level - sub) if lower_is_better else (sub - level)
+            f = np.where(np.isfinite(f), f, -1.0)
+            # An outside layer all round, a thousandth of a step beyond the box, caps the surface on the box faces
+            f = np.pad(f, 1, constant_values=-1.0)
+            coords = [np.concatenate(([g[0] - 1e-3 * (g[1] - g[0])], g, [g[-1] + 1e-3 * (g[-1] - g[-2])]))
+                      for g in sub_grids]
+
+            # Marching tetrahedra: six tetrahedra per grid cube, each one the surface crosses gives one triangle or two
+            corner = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+                               [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]])
+            cubes = np.stack(np.meshgrid(*[np.arange(n - 1) for n in f.shape], indexing='ij'), -1).reshape(-1, 3)
+            cube_vals = np.stack([f[tuple((cubes + c).T)] for c in corner], 1)
+            mixed = (cube_vals >= 0).any(1) & (cube_vals < 0).any(1)
+            cubes, cube_vals = cubes[mixed], cube_vals[mixed]
+            cube_pos = np.stack([np.stack([coords[d][cubes[:, d] + c[d]] for d in range(3)], -1) for c in corner], 1)
+            triangles = []
+            for tet in ([0, 5, 1, 6], [0, 1, 2, 6], [0, 2, 3, 6], [0, 3, 7, 6], [0, 7, 4, 6], [0, 4, 5, 6]):
+                P, F = cube_pos[:, tet], cube_vals[:, tet]
+                inside = F >= 0
+                k = inside.sum(1)
+                # Inside vertices first; the edge from vertex a to b is crossed where F falls to zero
+                order = np.argsort(~inside, axis=1, kind='stable')
+                P = np.take_along_axis(P, order[..., None], 1)
+                F = np.take_along_axis(F, order, 1)
+                # Away from the inside: used to turn every triangle's front to the outside, for consistent shading
+                out_mask = (np.arange(4)[None, :] >= k[:, None])[..., None]
+                outward = (np.where(out_mask, P, 0).sum(1) / np.maximum(4 - k, 1)[:, None]
+                           - np.where(out_mask, 0, P).sum(1) / np.maximum(k, 1)[:, None])
+                cross = lambda i, j, sel: P[sel, i] + (F[sel, i] / (F[sel, i] - F[sel, j]))[:, None] * (P[sel, j] - P[sel, i])
+                for sel, tris in ((k == 1, lambda sel: [(cross(0, 1, sel), cross(0, 2, sel), cross(0, 3, sel))]),
+                                  (k == 3, lambda sel: [(cross(0, 3, sel), cross(1, 3, sel), cross(2, 3, sel))]),
+                                  (k == 2, lambda sel: [(cross(0, 2, sel), cross(0, 3, sel), cross(1, 3, sel)),
+                                                        (cross(0, 2, sel), cross(1, 3, sel), cross(1, 2, sel))])):
+                    if not sel.any():
+                        continue
+                    for v0, v1, v2 in tris(sel):
+                        flip = np.einsum('ij,ij->i', np.cross(v1 - v0, v2 - v0), outward[sel]) < 0
+                        v1, v2 = np.where(flip[:, None], v2, v1), np.where(flip[:, None], v1, v2)
+                        triangles.append(np.stack([v0, v1, v2], 1))
+            if sum(len(t) for t in triangles) <= 12000:
+                break
+        if triangles:
+            surface = Poly3DCollection(np.concatenate(triangles), facecolors=colour, linewidths=0,
+                                       shade=True, lightsource=matplotlib.colors.LightSource(315, 45))
+            ax.add_collection3d(surface)
+        # A solid surface shows no seams; the markers are drawn after it and kept on top, so the best fit stays visible inside
+        ax.computed_zorder = False
+        # A dot at every scanned point, i.e. every point actually simulated; clicking one picks it
+        points = None
+        if raw_points is not None:
+            points = np.stack([m.ravel() for m in np.meshgrid(*raw_points, indexing='ij')], 1)
+            ax.scatter(*points.T, s=7, c=ax_fg, alpha=0.45, depthshade=False, picker=True,
+                       pickradius=4, label='scanned point')
+        for pt, style in ((best_value, dict(marker='*', s=220, c='white', edgecolors='k', label='best fit')),
+                          (mark_residual, dict(marker='o', s=110, facecolors='none', edgecolors='#00e5ff',
+                                               linewidths=2.0, label='residuals shown')),
+                          (mark_loaded, dict(marker='D', s=90, facecolors='none', edgecolors='#ff9800',
+                                             linewidths=2.0, label='current Sys'))):
+            if pt is not None:
+                ax.scatter(*[[v] for v in pt], depthshade=False, zorder=5, **style)
+        for d, (setter, g) in enumerate(zip((ax.set_xlim, ax.set_ylim, ax.set_zlim), grids)):
+            setter(g[0], g[-1])
+        ax.set_xlabel(labels[0])
+        ax.set_ylabel(labels[1])
+        ax.set_zlabel(labels[2])
+        ax.zaxis.label.set_color(ax_fg)
+        ax.set_box_aspect((1, 1, 1))
+        if any(pt is not None for pt in (best_value, mark_residual, mark_loaded)):
+            leg = ax.legend(loc='upper left', fontsize='xx-small', framealpha=0.65,
+                            handlelength=1.2, borderpad=0.4, labelspacing=0.3)
+            for text in leg.get_texts():
+                text.set_color('black')
+        ax.set_title(f'{value_label} = {level:.4g} surface' + (f'  ({subtitle})' if subtitle else '')
+                     + ('' if triangles else '\nno scanned point is better than this level'))
+        # The colorbar stands in for Chimera's histogram: where the level sits in the range of values
+        self.cbar = self.figure.colorbar(matplotlib.cm.ScalarMappable(norm, self.cmap), ax=ax, shrink=0.7, pad=0.1)
+        self.cbar.ax.axhline(level, color=ax_fg, linewidth=2.5)
+        self.cbar.set_label(value_label)
+        self.cbar.ax.yaxis.label.set_color(ax_fg)
+        self.cbar.ax.tick_params(colors=ax_fg)
+        self.panels[ax] = {'kind': 'volume', 'axes': (0, 1, 2), 'grids': tuple(grids),
+                           'vals': results, 'value_label': value_label, 'pick': best_value,
+                           'points': points, 'triangles': sum(len(t) for t in triangles), 'stride': stride}
+        self.canvas.draw_idle()
+
+    def _nearest_index(self, info, event):
+        """Snap the cursor to the nearest drawn point of the panel under it."""
+        coords = (event.xdata,) if info['kind'] == 'curve' else (event.xdata, event.ydata)
+        return tuple(int(np.argmin(np.abs(g - c))) for g, c in zip(info['grids'], coords))
 
     def on_move(self, event):
-        if event.inaxes != self.ax or self.results is None:
+        info = self.panels.get(event.inaxes)
+        # In 3D the cursor position is a projection, not a parameter point; the toolbar shows its own readout
+        if info is None or event.xdata is None or info['kind'] == 'volume':
             return
-        idx = self._nearest_index(event.xdata, event.ydata)
-        if idx is None:
-            return
-        i, j = idx
+        idx = self._nearest_index(info, event)
         if self.on_hover_callback:
-            self.on_hover_callback(self.grid1[i], self.grid2[j], self.results[i, j])
+            self.on_hover_callback(info, tuple(g[i] for g, i in zip(info['grids'], idx)),
+                                   info['vals'][idx])
 
     def on_click(self, event):
-        if event.inaxes != self.ax or self.results is None:
+        info = self.panels.get(event.inaxes)
+        if info is None or event.xdata is None:
+            return
+        # In 3D, clicks are taken on release (see on_release), so dragging still rotates and zooms
+        if info['kind'] == 'volume':
+            self._press_xy = (event.x, event.y)
             return
         # Double-click reports the raw data coordinates rather than a
-        # snapped grid1/grid2 pair: what is displayed here is the *fine*
+        # snapped grid point: what is displayed here is the *fine*
         # interpolated grid, but stored simulations only exist at the
         # original coarse scan points, so the frame does its own snapping
         # against the coarse axes it kept.
         if event.button == 1 and event.dblclick:
             if self.on_doubleclick_callback:
-                self.on_doubleclick_callback(event.xdata, event.ydata)
+                coords = (event.xdata,) if info['kind'] == 'curve' else (event.xdata, event.ydata)
+                self.on_doubleclick_callback(info, coords)
             return
         if event.button != 3:
             return
-        idx = self._nearest_index(event.xdata, event.ydata)
-        if idx is None:
-            return
-        i, j = idx
+        idx = self._nearest_index(info, event)
         if self.on_rightclick_callback:
-            self.on_rightclick_callback(self.grid1[i], self.grid2[j], self.results[i, j])
+            self.on_rightclick_callback(info, tuple(g[i] for g, i in zip(info['grids'], idx)),
+                                        info['vals'][idx])
+
+    def on_pick(self, event):
+        # A scanned-point dot under the press: the one nearest the cursor on screen, kept with where the press was
+        info = self.panels.get(event.artist.axes)
+        if info is None or info.get('points') is None:
+            return
+        ax, pts = event.artist.axes, info['points'][event.ind]
+        x2, y2, _z = proj3d.proj_transform(pts[:, 0], pts[:, 1], pts[:, 2], ax.get_proj())
+        screen = ax.transData.transform(np.column_stack([x2, y2]))
+        mouse = (event.mouseevent.x, event.mouseevent.y)
+        nearest = int(np.argmin(np.hypot(screen[:, 0] - mouse[0], screen[:, 1] - mouse[1])))
+        self._picked = (mouse, tuple(pts[nearest]))
+
+    def on_release(self, event):
+        # A click without a drag in 3D: left on a dot shows its residuals, right loads that dot, or the best fit off the dots
+        info = self.panels.get(event.inaxes)
+        if info is None or info['kind'] != 'volume' or getattr(self, '_press_xy', None) != (event.x, event.y):
+            return
+        picked = getattr(self, '_picked', None)
+        point = picked[1] if picked is not None and picked[0] == (event.x, event.y) else None
+        if event.button == 1 and point is not None and self.on_doubleclick_callback:
+            self.on_doubleclick_callback(info, point)
+        elif event.button == 3 and self.on_rightclick_callback and (point or info['pick']) is not None:
+            self.on_rightclick_callback(info, point if point is not None else info['pick'], np.nan)
 
 
 # --------------------------------------------------------------------------- #
@@ -594,14 +751,15 @@ class GridSearchFrame(wx.Frame):
     RUN_IN_THREAD = True
 
     STORE_BYTES_PER_POINT = 4
-    # Above this predicted total the user is asked whether to keep storing.
+    # Above this share of the free memory the predicted use triggers a warning; the fixed size is the fallback without psutil.
+    STORE_WARN_FRACTION = 1.0 / 3.0
     STORE_WARN_BYTES = 0.5 * 1024 ** 3
 
     def __init__(self, mainWindow):
-        super().__init__(mainWindow, title="Sys 2D Grid Search", size=(1200, 720))
+        super().__init__(mainWindow, title="Sys Grid Search", size=(1200, 720))
         self.main = mainWindow
 
-        self._selected = []       # ordered list of selected param names (max 2)
+        self._selected = []       # ordered list of selected param names (max 3)
         self._param_by_name = {}
         self._bool_props = {}
         self.range_ctrls = {}
@@ -609,20 +767,22 @@ class GridSearchFrame(wx.Frame):
         self._cancel_event = threading.Event()
         self._running = False
         self._closing = False
-        self._last_param1 = None
-        self._last_param2 = None
+        self._last_params = None   # scanned parameter descriptors, in scan order
         self._last_rmsd = None
         self._last_rmsd_norm = None
         self._last_rmsd_n = None
-        self._last_rmsd_SumSqRes = None
+        self._last_deviance = None
         self._last_rmsd_nk = None
         self._last_n_datasets = 0
         self._last_noise = None
-        self._fit_noise = False
-        self._last_grid1 = None
-        self._last_grid2 = None
+        self._run_criterion = mf.FIT_DEFAULT     # criterion of the scan in progress
+        self._last_criterion = mf.FIT_DEFAULT    # criterion of the scan on display
+        self._last_grids = None    # scanned values of each parameter
         self._last_N = 0
-        self._last_click_ij = None
+        self._last_click_idx = None
+        self._iso_level = None     # 3D surface level, in the displayed statistic; None = the default for the mode
+        self._iso_mode = None      # display mode the level was set in, since the units change with it
+        self._iso_scale = 1.0      # the knob shows the level divided by this power of ten
         self._sim_store = {}
         # Every store this panel has created, including cancelled scans' and
         # superseded ones. Nothing is erased until the window closes, and this
@@ -646,7 +806,7 @@ class GridSearchFrame(wx.Frame):
         self.cmap = self.cmap_base
 
         self.statusbar = theme.StatusStrip(self)
-        self.statusbar.SetStatusText("Select two Sys parameters, set their ranges, then Run.")
+        self.statusbar.SetStatusText("Select one to three Sys parameters, set their ranges, then Run.")
 
         splitter = wx.SplitterWindow(self, style=wx.SP_3D)
         left = wx.Panel(splitter)
@@ -696,10 +856,23 @@ class GridSearchFrame(wx.Frame):
         self.range_panel.SetSizer(self.range_sizer)
         leftsizer.Add(self.range_panel, 0, wx.EXPAND | wx.ALL, 4)
         
-        self.chk_use_noise = wx.CheckBox(left, label="subtract exp. noise")
-        self.chk_use_noise.SetValue(False)
-        self.chk_use_noise.SetToolTip(
-            "subtract each spectrum's per-point noise level.")
+        criterion_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        criterion_sizer.Add(wx.StaticText(left, label="Fit criterion:"),
+                            0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self.criterion_keys = list(mf.FIT_CRITERIA)
+        self.criterion_choice = wx.Choice(left, choices=[c['label'] for c in mf.FIT_CRITERIA.values()])
+        self.criterion_choice.SetSelection(self.criterion_keys.index(mf.FIT_DEFAULT))
+        self.criterion_choice.SetToolTip(
+            "How a simulation is scored against a magnitude spectrum, whose empty\n"
+            "regions sit on a noise bed of about 1.25 sigma rather than at zero.\n"
+            "Magnitude, no correction: plain least squares; favours lines too broad.\n"
+            "Magnitude, measured bed subtracted: over-corrects under the peaks.\n"
+            "Squared magnitude: fits E^2 = c^2 S^2 + 2 sigma^2, with the bed term\n"
+            "  fitted or taken from the measured noise. Unbiased.\n"
+            "Rician likelihood: the exact probability of each magnitude point, with\n"
+            "  sigma measured or fitted. Unbiased and the most precise; slowest.\n"
+            "Measured options use each spectrum's noise level (bed height).")
+        criterion_sizer.Add(self.criterion_choice, 1, wx.ALIGN_CENTER_VERTICAL)
         self.chk_store_sims = wx.CheckBox(
             left, label="Keep simulations in memory")
         self.chk_store_sims.SetValue(True)
@@ -708,7 +881,7 @@ class GridSearchFrame(wx.Frame):
 
         leftsizer.Add(self.chk_store_sims, 0, wx.ALIGN_LEFT | wx.RIGHT, 10)
 
-        leftsizer.Add(self.chk_use_noise, 0, wx.ALIGN_LEFT)
+        leftsizer.Add(criterion_sizer, 0, wx.EXPAND | wx.TOP, 4)
 
         # ---- Parallel execution ------------------------------------------
         # Grid points are independent, so they can be farmed out to separate
@@ -787,9 +960,12 @@ class GridSearchFrame(wx.Frame):
         self.display_choice = wx.Choice(left, choices=self.DISPLAY_LABELS)
         self.display_choice.SetSelection(2)
         self.display_choice.SetToolTip(
-            "RMSD: the raw pooled fitness, in experimental intensity units.\n"
-            "Normalized RMSD: each dataset scored against its own null model (0-perferct fit, 1 - no sim)\n"
-            "Probability: p(param|data)~[Sum Square Roots]^(-N/2) ")
+            "RMSD: the fit criterion's own pooled score -- RMSD of the magnitudes,\n"
+            "  RMSD of the squared magnitudes, or -2 ln L per point for Rician.\n"
+            "Normalized RMSD: each dataset scored against the same criterion with no\n"
+            "  simulation (1 = no better than no simulation; Rician uses (L_null/L)^(2/N))\n"
+            "Probability: Rician, p ~ L^(1/oversampling); otherwise\n"
+            "  p(param|data) ~ [sum of squared residuals]^(-N/2)")
         display_sizer.Add(self.display_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
 
         display_sizer.Add(wx.StaticText(left, label="Smooth: "),
@@ -820,6 +996,24 @@ class GridSearchFrame(wx.Frame):
         theme.theme_control(self.neff_divisor)
         oversample_sizer.Add(self.neff_divisor, 0, wx.ALIGN_LEFT)
         leftsizer.Add(oversample_sizer, 0, wx.ALL, 4)
+        # Three-parameter scans only: the level of the surface, in the units of the displayed statistic
+        iso_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.lbl_iso = wx.StaticText(left, label="Surface level:")
+        iso_sizer.Add(self.lbl_iso, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self.iso_level = wx.SpinCtrlDouble(left, min=0.0, max=1.0, inc=0.01, initial=0.0,
+                                           size=(110, -1), style=wx.SP_ARROW_KEYS | wx.TE_PROCESS_ENTER)
+        self.iso_level.SetDigits(4)
+        self.iso_level.SetToolTip(
+            "Value of the displayed statistic the 3D surface is drawn at; it encloses every\n"
+            "point better than this (lower RMSD, higher probability). The black line on the\n"
+            "colorbar marks it. Starts at the 95% level for the probability displays.\n"
+            "Right-click to set the arrow step.")
+        theme.theme_control(self.iso_level)
+        iso_sizer.Add(self.iso_level, 0, wx.ALIGN_CENTER_VERTICAL)
+        leftsizer.Add(iso_sizer, 0, wx.ALL, 4)
+        self.iso_controls = (self.lbl_iso, self.iso_level)
+        for ctrl in self.iso_controls:
+            ctrl.Hide()
         #############################################
         rmsd_contour_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self.chk_rmsd_contours = wx.CheckBox(left, label="As Contours")
@@ -875,7 +1069,6 @@ class GridSearchFrame(wx.Frame):
         self.chk_invert_cmap.Bind(wx.EVT_CHECKBOX, self.on_invert_cmap_toggle)
         self.interp_choice.Bind(wx.EVT_CHOICE, self.on_analysis_choice_changed)
         #self.ci_method_choice.Bind(wx.EVT_CHOICE, self.on_analysis_choice_changed)
-        self.chk_use_noise.Bind(wx.EVT_CHECKBOX, self.on_analysis_choice_changed)
         self.btn_residuals.Bind(wx.EVT_BUTTON, self.on_toggle_residuals)
         self.chk_rmsd_contours.Bind(wx.EVT_CHECKBOX, self.on_analysis_choice_changed)
         self.display_choice.Bind(wx.EVT_CHOICE, self.on_display_mode_changed)
@@ -892,6 +1085,10 @@ class GridSearchFrame(wx.Frame):
         theme.bind_spin_enter(self.rmsd_contour_width,
                               lambda: self.on_analysis_choice_changed(None))
         self.rmsd_contour_width.Bind(wx.EVT_KILL_FOCUS, self.on_analysis_choice_changed)
+        self.iso_level.Bind(wx.EVT_SPINCTRLDOUBLE, self.on_iso_level_changed)
+        theme.bind_spin_enter(self.iso_level, lambda: self.on_iso_level_changed(None))
+        for evt in (wx.EVT_CONTEXT_MENU, wx.EVT_RIGHT_DOWN):
+            self.iso_level.Bind(evt, lambda e: self.main.tabulated_panel.on_step_menu(self.iso_level))
         self.btn_run.Bind(wx.EVT_BUTTON, self.on_run_or_cancel)
         self.param_pg.Bind(wxpg.EVT_PG_CHANGED, self.on_param_toggle)
         self.Bind(wx.EVT_CLOSE, self.on_close)
@@ -970,10 +1167,8 @@ class GridSearchFrame(wx.Frame):
         self.cmap = self.cmap_base.reversed() if self.cmap_inverted else self.cmap_base
         self.heatmap.set_colormap(self.cmap)
         self._paint_swatch()
-        # In contour display mode recolouring the mappable in place does not
-        # restyle the drawn lines, so redraw from the cached results (cheap
-        # -- no re-scanning; see _refresh_display).
-        if self._last_rmsd is not None and self.chk_rmsd_contours.GetValue():
+        # Recolouring in place misses contour lines and the 3D surface, so redraw from the cached results (no re-scanning)
+        if self._last_rmsd is not None:
             self._refresh_display()
 
     # ------------------------------------------------------------------
@@ -1039,10 +1234,10 @@ class GridSearchFrame(wx.Frame):
             event.Skip()
             return
         if prop.GetValue():
-            if len(self._selected) >= 2:
+            if len(self._selected) >= 3:
                 prop.SetValue(False)
                 self.statusbar.SetStatusText(
-                    "Only two parameters can be scanned at once - deselect one first.")
+                    "Only three parameters can be scanned at once - deselect one first.")
                 return
             self._selected.append(pname)
         else:
@@ -1052,7 +1247,7 @@ class GridSearchFrame(wx.Frame):
         self._rebuild_range_controls()
 
     def _sync_param_lock_state(self):
-        lock = len(self._selected) >= 2
+        lock = len(self._selected) >= 3
         for pname, prop in self._bool_props.items():
             prop.Enable(True if pname in self._selected else not lock)
 
@@ -1069,7 +1264,7 @@ class GridSearchFrame(wx.Frame):
         self.range_ctrls = {}
         if not self._selected:
             self.range_sizer.Add(
-                wx.StaticText(self.range_panel, label="(select two parameters above)"))
+                wx.StaticText(self.range_panel, label="(select one to three parameters above)"))
             self._relayout_left()
             return
 
@@ -1125,8 +1320,8 @@ class GridSearchFrame(wx.Frame):
         self._start_run()
 
     def _start_run(self):
-        if len(self._selected) != 2:
-            wx.MessageBox("Select exactly two Sys parameters to scan.", "Grid Search",
+        if not 1 <= len(self._selected) <= 3:
+            wx.MessageBox("Select one, two or three Sys parameters to scan.", "Grid Search",
                           wx.OK | wx.ICON_WARNING)
             return
 
@@ -1160,44 +1355,70 @@ class GridSearchFrame(wx.Frame):
         #                   "Grid Search->_start_run", wx.OK | wx.ICON_ERROR)
         #     return
 
-        param1 = self._param_by_name[self._selected[0]]
-        param2 = self._param_by_name[self._selected[1]]
-        grid1 = np.linspace(ranges[0][0], ranges[0][1], ranges[0][2])
-        grid2 = np.linspace(ranges[1][0], ranges[1][1], ranges[1][2])
-        self._last_param1, self._last_param2 = param1, param2
+        params = [self._param_by_name[pname] for pname in self._selected]
+        grids = [np.linspace(vmin, vmax, npts) for vmin, vmax, npts in ranges]
+        grid_shape = tuple(len(g) for g in grids)
+        n_points = int(np.prod(grid_shape))
 
         # Slice each dataset's experimental region once, up front
-        self._fit_noise = self.chk_use_noise.GetValue()
-        
+        criterion = self.criterion_keys[self.criterion_choice.GetSelection()]
+
         self._region_cache = []
         self._last_noise = []
         per_point = 0
         for dd in active_data:
-            region = self.main.dataset_region(dd, self._fit_noise)
+            region = self.main.dataset_region(dd)
             if region is not None:
                 self._last_noise.append((region['sigma'], region['n'], region['null_rms']))
                 per_point += region['exp'].size
             else:
                 wx.MessageBox("_start_run: active region is empty \n"
                               "at least for one dataset. Abort run", "Grid Search->_start_run", wx.OK | wx.ICON_ERROR)
-                return    
+                return
+            if mf.FIT_CRITERIA[criterion]['needs_noise'] and not region['sigma']:
+                wx.MessageBox(f"\"{mf.FIT_CRITERIA[criterion]['label']}\" needs a noise level, and "
+                              f"{dd.get('title', dd.get('fname', 'a dataset'))} has none.\n"
+                              "Transform the spectrum again, set its Noise, or pick a "
+                              "fitted criterion. Abort run",
+                              "Grid Search->_start_run", wx.OK | wx.ICON_ERROR)
+                return
             self._region_cache.append(region)
+        self._run_criterion = criterion
 
         store_sims = self.chk_store_sims.GetValue()
-        if store_sims:
-            # predicted cost of keeping every grid point's interpolated simulation:
-            est = per_point * len(grid1) * len(grid2) * self.STORE_BYTES_PER_POINT
-            if est > self.STORE_WARN_BYTES:
+        # Predicted memory: stored simulations, per-point result arrays, and for 3D the interpolated cubes the display builds
+        est_store = per_point * n_points * self.STORE_BYTES_PER_POINT
+        est_results = n_points * (3 + 2 * len(self._region_cache)) * 8
+        est_display = 3 * 8 * max([160] + list(grid_shape)) ** 3 if len(grids) == 3 else 0
+        est = est_results + est_display + (est_store if store_sims else 0)
+        limit = self.STORE_WARN_BYTES
+        if psutil is not None:
+            limit = psutil.virtual_memory().available * self.STORE_WARN_FRACTION
+        else:
+            print(f"[GridSearch] psutil not available: warning above a fixed {self.format_bytes(limit)} instead of a third of free memory")
+        if est > limit:
+            if store_sims:
                 answer = wx.MessageBox(
-                    f"Keeping every simulation  = {self.format_bytes(est)} on disk\n"
-                    f"Yes = store anyway (residual maps available)\n"
-                    "Grid Search - large storage requirement",
+                    f"This scan of {n_points} grid points needs about {self.format_bytes(est)} of memory, "
+                    f"{self.format_bytes(est_store)} of it for keeping every simulation.\n"
+                    f"That is more than a third of the free memory ({self.format_bytes(limit)}).\n\n"
+                    "Yes = run and keep the simulations anyway (residual maps available)\n"
+                    "No = run without keeping them\n"
+                    "Cancel = do not run",
+                    "Grid Search - large memory requirement",
                     wx.YES_NO | wx.CANCEL | wx.ICON_WARNING)
                 if answer == wx.CANCEL:
                     return
                 store_sims = (answer == wx.YES)
+            elif wx.MessageBox(
+                    f"This scan of {n_points} grid points needs about {self.format_bytes(est)} of memory, "
+                    f"more than a third of the free memory ({self.format_bytes(limit)}).\n\n"
+                    "Run anyway?",
+                    "Grid Search - large memory requirement",
+                    wx.YES_NO | wx.ICON_WARNING) != wx.YES:
+                return
 
-        self._last_click_ij = None
+        self._last_click_idx = None
 
         self.residuals.show_message(
             "Scan running -- double-click a grid point when it finishes."
@@ -1210,16 +1431,15 @@ class GridSearchFrame(wx.Frame):
         func_rows = list(self.func_rows_snapshot)          # [[label, expr], ...]
         base_variable_values = dict(self.func_var_snapshot)  # baseline for un-scanned funcvars
 
-        # Grid points are handed out as (i, j, v1, v2); 
+        # Grid points are handed out as (index tuple, value tuple)
         sim_store = None
         if store_sims:
             try:
                 sim_store = gsw.SimStore(
-                    [region['exp'].shape for region in self._region_cache],
-                    len(grid1), len(grid2))
+                    [region['exp'].shape for region in self._region_cache], grid_shape)
             except (MemoryError, OSError, ValueError) as e:
                 wx.MessageBox(
-                    f"Could not reserve {self.format_bytes(est)} of shared "
+                    f"Could not reserve {self.format_bytes(est_store)} of shared "
                     f"memory for the stored simulations:\n\n"
                     f"{type(e).__name__}: {e}\n\n"
                     f"The scan will run without storing them.",
@@ -1235,16 +1455,16 @@ class GridSearchFrame(wx.Frame):
             'opt_template': opt_template,
             'func_rows': func_rows,
             'base_variable_values': base_variable_values,
-            'param1': param1,
-            'param2': param2,
+            'params': params,
             'records': gsw.dataset_records(active_data, self._region_cache),
+            'criterion': criterion,
             'store_layout': sim_store.layout if sim_store is not None else None,
             }
-        tasks = [(i, j, float(v1), float(v2))
-                 for i, v1 in enumerate(grid1)
-                 for j, v2 in enumerate(grid2)]
+        # A generator, so a large 3D scan never holds its whole task list in memory
+        tasks = ((idx, tuple(float(g[i]) for g, i in zip(grids, idx)))
+                 for idx in np.ndindex(*grid_shape))
 
-        total = len(tasks)
+        total = n_points
         n_workers = self.spin_workers.GetValue() if self.chk_parallel.GetValue() else 1
         use_pool = n_workers > 1
 
@@ -1257,6 +1477,7 @@ class GridSearchFrame(wx.Frame):
         self.range_panel.Enable(False)
         self.btn_cmap.Disable()
         self.chk_store_sims.Enable(False)
+        self.criterion_choice.Enable(False)
         self.chk_parallel.Enable(False)
         self.spin_workers.Enable(False)
         self.gauge.SetRange(total)
@@ -1267,7 +1488,7 @@ class GridSearchFrame(wx.Frame):
             f"Starting grid search on {n_workers} workers...") 
 
 
-        args = (payload, tasks, grid1, grid2, param1, param2,
+        args = (payload, tasks, total, grids, params,
                 self._cancel_event, sim_store, use_pool, n_workers)
         #self.RUN_IN_THREAD = False
         if self.RUN_IN_THREAD:
@@ -1277,44 +1498,43 @@ class GridSearchFrame(wx.Frame):
         else:
             self.worker_run(*args)
 
-    def worker_run(self, payload, tasks, grid1, grid2, param1, param2,
+    def worker_run(self, payload, tasks, total, grids, params,
                    cancel_event, sim_store, use_pool, n_workers):
         """Drive one scan to completion from a background thread.
         All modes run gsw.run_point
         """
-        n1, n2 = len(grid1), len(grid2)
+        shape = tuple(len(g) for g in grids)
         n_ds = len(payload['records'])
-        rmsd = np.full((n1, n2), np.nan)
-        rmsd_norm = np.full((n1, n2), np.nan)
-        total_n = np.zeros((n1, n2), dtype=int)
-        # Per-dataset residuals, needed by the posterior. Two floats per
+        rmsd = np.full(shape, np.nan)
+        rmsd_norm = np.full(shape, np.nan)
+        total_n = np.zeros(shape, dtype=int)
+        # Per-dataset deviances, needed by the posterior. Two floats per
         # dataset per grid point -- negligible next to anything else here.
-        rmsd_SumSqRes = np.full((n1, n2, n_ds), np.nan)
-        rmsd_nk = np.zeros((n1, n2, n_ds), dtype=int)
+        deviance = np.full(shape + (n_ds,), np.nan)
+        rmsd_nk = np.zeros(shape + (n_ds,), dtype=int)
         start = time.perf_counter()
         count = 0
-        total = len(tasks)
         n_failed_points = 0
         error_log = {}   # unique error message -> occurrence count
 
         def collect(result):
             nonlocal count, n_failed_points
-            (i, j, t_rmsd, t_total_n, t_rmsd_norm,
+            (idx, t_rmsd, t_total_n, t_rmsd_norm,
              stats, present, errs) = result
             if errs:
                 self._merge_error_log(error_log, errs)
             if sim_store is not None:
-                sim_store.note(i, j, present)
+                sim_store.note(idx, present)
                 
                 
             if np.isnan(t_rmsd):
                 n_failed_points += 1
-            rmsd[i, j] = t_rmsd
-            rmsd_norm[i, j] = t_rmsd_norm
-            total_n[i, j] = t_total_n
+            rmsd[idx] = t_rmsd
+            rmsd_norm[idx] = t_rmsd_norm
+            total_n[idx] = t_total_n
             for k, st in enumerate(stats):
                 if st is not None:
-                    rmsd_SumSqRes[i, j, k], rmsd_nk[i, j, k] = st
+                    deviance[idx + (k,)], rmsd_nk[idx + (k,)] = st
             count += 1
             wx.CallAfter(self._on_progress, count, total,
                          time.perf_counter() - start)
@@ -1363,10 +1583,10 @@ class GridSearchFrame(wx.Frame):
         else:
             print("[GridSearch] simulations were not stored (store_sims off)")
 
-        wx.CallAfter(self._on_finished, rmsd, total_n, grid1, grid2, param1, param2,
+        wx.CallAfter(self._on_finished, rmsd, total_n, grids, params,
                      cancel_event.is_set(), n_failed_points, total, rmsd_norm,
                      error_log, sim_store,
-                     n_ds, rmsd_SumSqRes, rmsd_nk)
+                     n_ds, deviance, rmsd_nk)
 
     def _on_progress(self, count, total, elapsed):
         if self._closing:
@@ -1377,9 +1597,9 @@ class GridSearchFrame(wx.Frame):
         self.lbl_progress.SetLabel(
             f"{count} / {total}   elapsed {elapsed:.0f}s   ETA {remaining:.0f}s")
 
-    def _on_finished(self, rmsd, total_n, grid1, grid2, param1, param2, cancelled,
+    def _on_finished(self, rmsd, total_n, grids, params, cancelled,
                       n_failed, total, rmsd_norm, error_log=None, sim_store=None,
-                      n_datasets=0, rmsd_SumSqRes=None, rmsd_nk=None):
+                      n_datasets=0, deviance=None, rmsd_nk=None):
         if self._closing:
             # The frame is going away; don't take a reference to the
             # worker's stored arrays, just let them be collected.
@@ -1393,6 +1613,7 @@ class GridSearchFrame(wx.Frame):
         self.range_panel.Enable(True)
         self.btn_cmap.Enable()
         self.chk_store_sims.Enable(True)
+        self.criterion_choice.Enable(True)
         self.chk_parallel.Enable(True)
         self.spin_workers.Enable(self.chk_parallel.GetValue())
         self._sync_param_lock_state()
@@ -1411,22 +1632,23 @@ class GridSearchFrame(wx.Frame):
         self._sim_store = sim_store if sim_store is not None else {}
         if not self._sim_store:
             self._region_cache = None
-        self._last_click_ij = None
+        self._last_click_idx = None
         self.residuals.show_message(
-            "Double-click a point on the fitness map to show its "
+            "Double-click a point on the fitness map (in 3D, click a dot) to show its "
             "residual maps." if self._sim_store else
             "No simulations were stored for this scan.")
 
+        self._last_criterion = self._run_criterion
         self._last_rmsd = rmsd
         self._last_rmsd_norm = rmsd_norm
         self._last_rmsd_n = total_n
-        self._last_rmsd_SumSqRes = rmsd_SumSqRes
+        self._last_deviance = deviance
         self._last_rmsd_nk = rmsd_nk
         self._last_n_datasets = n_datasets
-        self._last_grid1 = grid1
-        self._last_grid2 = grid2
-        self._last_param1 = param1
-        self._last_param2 = param2
+        self._last_grids = grids
+        self._last_params = params
+        # A new scan starts its 3D surface at the default level
+        self._iso_level = None
         self._refresh_display()
 
         msg = "Grid search finished."
@@ -1473,6 +1695,9 @@ class GridSearchFrame(wx.Frame):
         every control change -- no re-scanning involved."""
         if self._last_rmsd is None:
             return
+        # The level knob only means something for a three-parameter scan
+        for ctrl in self.iso_controls:
+            ctrl.Show(self._last_grids is not None and len(self._last_grids) == 3)
 
         drew = self.displayResults()
         # drew = False
@@ -1486,69 +1711,68 @@ class GridSearchFrame(wx.Frame):
         self.Layout()
 
     def _current_sys_point(self):
-        """Where the main window's Sys currently sits, in the plane of the
-        two scanned parameters -- read live rather than remembered, so it
-        follows whatever the main grid holds now, however it got there
-        (loaded from this window, typed in by hand, driven by a Function
-        Modifier). Returns None if either parameter no longer exists."""
-        if self._last_param1 is None or self._last_param2 is None:
+        """Where the main window's Sys currently sits along every scanned
+        parameter -- read live rather than remembered, so it follows whatever
+        the main grid holds now, however it got there (loaded from this
+        window, typed in by hand, driven by a Function Modifier). Returns None
+        if any parameter no longer exists."""
+        if self._last_params is None:
             return None
         try:
             params = self.main.tabulated_panel.Sys_param.parameters
         except AttributeError:
             return None
-        v1 = self.read_param_value(params, self._last_param1)
-        v2 = self.read_param_value(params, self._last_param2)
-        if v1 is None or v2 is None:
-            return None
-        return (v1, v2)
+        point = [self.read_param_value(params, p) for p in self._last_params]
+        return None if any(v is None for v in point) else point
 
-    def _marker_points(self):
-        if self._last_grid1 is None or self._last_grid2 is None:
-            return None, None
-        lo1, hi1 = self._last_grid1[0], self._last_grid1[-1]
-        lo2, hi2 = self._last_grid2[0], self._last_grid2[-1]
+    def _marker_points(self, best):
+        """Residual, current-Sys and best-fit points; None where off the scanned range."""
+        grids = self._last_grids
+        resid = None
+        if self._last_click_idx is not None and len(self._last_click_idx) == len(grids):
+            resid = [g[i] for g, i in zip(grids, self._last_click_idx)]
+        out = []
+        for pt in (resid, self._current_sys_point(), best):
+            keep = pt is not None and all(min(g[0], g[-1]) <= v <= max(g[0], g[-1]) for g, v in zip(grids, pt))
+            out.append(tuple(pt) if keep else None)
+        return out
 
-        def in_range(pt):
-            if pt is None:
-                return None
-            x, y = pt
-            if min(lo1, hi1) <= x <= max(lo1, hi1) and \
-               min(lo2, hi2) <= y <= max(lo2, hi2):
-                return (x, y)
-            return None
+    def _mode_values(self, view, d_level, n_out=160):
+        """One picture's (fine grids, values, value label, 95% level or None) in the displayed statistic."""
+        grids = self._last_grids
+        # log p of the 95% level for a picture of d_level parameters: -chi2_d(0.95)/2, ln(0.05) for a map
+        level = -stats.chi2.ppf(view['conf'], d_level) / 2
+        if view['mode'] in ('RMSD', 'Normalized RMSD'):
+            coarse = self._last_rmsd if view['mode'] == 'RMSD' else self._last_rmsd_norm
+            fine, vals, _used = self._interpolate_grid(view['method'], grids, coarse, n_out)
+            value_label = (mf.FIT_CRITERIA[self._last_criterion]['score_label']
+                           if view['mode'] == 'RMSD' else "norm_RMSD")
+            return fine, vals, value_label, None
+        fine, logp, _used = self._interpolate_grid(view['method'], grids, view['log_post'], n_out)
+        if view['mode'] == 'Posterior Probability':
+            total = np.sum(np.exp(logp))
+            return fine, np.exp(logp) / total, "p", np.exp(level) / total
+        return fine, logp - np.max(logp), "log(p)", level
 
-        resid_pt = None
-        if self._last_click_ij is not None:
-            i, j = self._last_click_ij
-            if i < len(self._last_grid1) and j < len(self._last_grid2):
-                resid_pt = (self._last_grid1[i], self._last_grid2[j])
-        return in_range(resid_pt), in_range(self._current_sys_point())
     def displayResults(self):
         
         CONF_LEVEL = 0.95
-        if self._last_rmsd_SumSqRes is None or self._last_rmsd_nk is None:
+        if self._last_deviance is None or self._last_rmsd_nk is None:
             return False
         
         sel = self.display_choice.GetSelection()
         mode = ('RMSD', 'Normalized RMSD', 'Posterior Probability', 'log Posterior')[max(sel, 0)]
-        grid1 = self._last_grid1
-        grid2 = self._last_grid2
-        param1 = self._last_param1
-        param2 = self._last_param2
-        label1 = self.param_full_label(param1)
-        label2 = self.param_full_label(param2)
+        grids = self._last_grids
+        labels = [self.param_full_label(p) for p in self._last_params]
         method = ['none', 'linear', 'cubic'][self.interp_choice.GetSelection()]
         
         # CALCULATE CONFIDENCE INTERVALS FROM POSTERIOR
         # Using Jeffrey's prior for noise
         divisor = float(self.neff_divisor.GetValue())
-        n_eff = self._last_rmsd_nk/divisor 
-        # posterior probability p(theta|Data)~ sum(residuals^2)^(-n_eff/2)
-        # log(p(theta|Data)) ~ - n_eff/2*log(sum(residuals^2))
-        logJ = -(n_eff/2.0)*np.log(self._last_rmsd_SumSqRes)
+        # deviance -2 ln L per dataset, so log p = ln L / oversampling (N ln SSR for sums of squares: p ~ SSR^(-N_eff/2))
+        logJ = -self._last_deviance / (2.0 * divisor)
         # in log space,posteriors from all datasets add, so we can sum them up to get total posterior
-        log_post = logJ.sum(axis=2)
+        log_post = logJ.sum(axis=-1)
         log_post -= log_post.max()
         
         # ii, jj = np.unravel_index(np.argmax(log_post), log_post.shape)
@@ -1573,112 +1797,112 @@ class GridSearchFrame(wx.Frame):
         # self.lbl_ci.SetLabel(f"{label1} = {x0_fit:.5g} ± {half_width[0]:.5g}  ({CONF_LEVEL*100:.2f}%)\n"
         #                      f"{label2} = {y0_fit:.5g} ± {half_width[1]:.5g}  ({CONF_LEVEL*100:.2f}%)")
         
-        ########### WHAT TO PLOT ##############################################
-        contour_levels = None
-        
-        fine1, fine2, fine_logp, used_method  = self._interpolate_grid(method, grid1, grid2, log_post)
-        
-        if mode == 'RMSD':
-            if self._last_rmsd is None: return False
-            out = self._interpolate_grid(method, grid1, grid2, self._last_rmsd)
-            fine_vals = out[2]
-            value_label = "RMSD"
-        elif mode == 'Normalized RMSD':
-            if self._last_rmsd_norm is None: return False
-            out = self._interpolate_grid(method, grid1, grid2, self._last_rmsd_norm)
-            fine_vals = out[2]
-            value_label = "norm_RMSD"
-        elif mode == 'Posterior Probability':
-            fine_vals = np.exp(fine_logp) 
-            value_label = "p"
-            thresh_post = (1-CONF_LEVEL)/np.sum(fine_vals)
-            contour_levels = [(thresh_post, "95%")]
-            fine_vals  /=np.sum(fine_vals)
-        elif mode == 'log Posterior':
-            fine_vals = fine_logp-np.max(fine_logp)
-            value_label = "log(p)"
-            thresh_post = np.log((1-CONF_LEVEL))
-            contour_levels = [(thresh_post, "95%")]
-            # fine_vals  /=np.sum(fine_vals)
-            
-        else:
-            return False
+        fine_grids, fine_logp, used_method = self._interpolate_grid(method, grids, log_post)
+
         ########### CREDIBLE INTERVALS ########################################
-        # do gausian fit over the max of interpolated map using polynomial method
-        ii, jj = np.unravel_index(np.argmax(fine_logp), fine_logp.shape)
+        # do gausian fit over the max of interpolated map using polynomial method, one line per parameter through the maximum
+        best = np.unravel_index(np.argmax(fine_logp), fine_logp.shape)
         
         npts = 5 # how many points to take on each side of the high point
-        
-        n0 = fine_logp.shape[0]
-        n1 = fine_logp.shape[1]
         width = 2 * npts + 1
-        
-        mini = min(max(ii - npts, 0), max(n0 - width, 0))
-        minj = min(max(jj - npts, 0), max(n1 - width, 0))
-        
-        cx = np.polyfit(fine1[mini:mini+width], fine_logp[mini:mini+width, jj], 2)
-        cy = np.polyfit(fine2[minj:minj+width], fine_logp[ii, minj:minj+width], 2)
-        
-        x0_fit = -cx[1] / (2 * cx[0])
-        sigmaX_fit = np.sqrt(1 / (2 * abs(cx[0])))
-        y0_fit = -cy[1] / (2 * cy[0])
-        sigmaY_fit = np.sqrt(1 / (2 * abs(cy[0])))
-        
         zp = ndtri((1 + CONF_LEVEL) / 2) # quantile
-        
-        half_width = [zp * sigmaX_fit, zp * sigmaY_fit]
-        # A =   (fine1[ii] - x0_fit)**2 / (2 * sigmaX_fit**2) \
-        #     + (fine2[jj] - y0_fit)**2 / (2 * sigmaY_fit**2)
-        
-        # techincally, the threshold is -1/2 chi^2_k(CONF) (k-dimentionality, so 2)
-        # but for that case, the threshold is equal to log(1-CONF)
-        
+        centers, half_width = [], []
+        for a, fine in enumerate(fine_grids):
+            lo = min(max(best[a] - npts, 0), max(len(fine) - width, 0))
+            line = list(best)
+            line[a] = slice(lo, lo + width)
+            c = np.polyfit(fine[lo:lo+width], fine_logp[tuple(line)], 2)
+            centers.append(-c[1] / (2 * c[0]))
+            half_width.append(zp * np.sqrt(1 / (2 * abs(c[0]))))
 
-        self.lbl_ci.SetLabel(f"{label1} = {x0_fit:.5g} ± {half_width[0]:.5g}  ({CONF_LEVEL*100:.2f}%)\n"
-                             f"{label2} = {y0_fit:.5g} ± {half_width[1]:.5g}  ({CONF_LEVEL*100:.2f}%)")
-        
-            
-            #bi, bj = np.unravel_index(np.nanargmax(fine_vals), fine_vals.shape)
-            
-        # else:
-        #     #bi, bj = np.unravel_index(np.nanargmin(fine_vals), fine_vals.shape)
-        #     #rmsd_min = fine_vals[bi, bj]
-        
+        self.lbl_ci.SetLabel("\n".join(f"{label} = {x0:.5g} ± {hw:.5g}  ({CONF_LEVEL*100:.2f}%)"
+                                       for label, x0, hw in zip(labels, centers, half_width)))
+
+        view = {'mode': mode, 'method': method, 'conf': CONF_LEVEL, 'log_post': log_post}
+        mark_resid, mark_loaded, best_pt = self._marker_points(centers)
+        axes = tuple(range(len(grids)))
+
+        ########### WHAT TO PLOT ##############################################
+        if len(grids) == 3:
+            # A coarser fine grid than the maps': redraw time grows with the triangle count, and 24 per axis keeps rotation near interactive
+            fine, fine_vals, value_label, level95 = self._mode_values(view, 3, n_out=24)
+            lower_is_better = mode in ('RMSD', 'Normalized RMSD')
+            if self._iso_level is None or self._iso_mode != mode:
+                best_val, worst_val = float(np.nanmin(fine_vals)), float(np.nanmax(fine_vals))
+                if lower_is_better:
+                    self._iso_level = best_val + 0.25 * (worst_val - best_val)
+                else:
+                    best_val, worst_val = worst_val, best_val
+                    self._iso_level = float(level95)
+                self._iso_mode = mode
+                # Range and arrow step follow the values whenever the level is reset; a step picked by right-click lasts until then
+                lo, hi = min(best_val, worst_val), max(best_val, worst_val)
+                # The knob shows the level divided by a power of ten when the values are too small or large for a spin box
+                top = max(abs(lo), abs(hi))
+                self._iso_scale = 10.0 ** np.floor(np.log10(top)) if top > 0 and not 1e-3 <= top < 1e4 else 1.0
+                self.lbl_iso.SetLabel("Surface level:" if self._iso_scale == 1.0
+                                      else f"Surface level (x {self._iso_scale:.0e}):")
+                step = 0.5 if mode == 'log Posterior' else ((hi - lo) / 50.0 if hi > lo else 1.0) / self._iso_scale
+                # Enough digits for both the step and the level itself, which can sit far below the peak (p at 95%)
+                shown = abs(self._iso_level / self._iso_scale)
+                self.iso_level.SetDigits(int(min(10, max(2, np.ceil(-np.log10(step)) + 1,
+                                                         np.ceil(-np.log10(shown)) + 3 if shown > 0 else 0))))
+                self.iso_level.SetRange(lo / self._iso_scale, hi / self._iso_scale)
+                self.iso_level.SetIncrement(step)
+            self.iso_level.SetValue(self._iso_level / self._iso_scale)
+            self.heatmap.show_volume(fine_vals, fine, labels, self._iso_level, lower_is_better,
+                                     subtitle=mode, value_label=value_label, best_value=best_pt,
+                                     mark_residual=mark_resid, mark_loaded=mark_loaded, raw_points=grids)
+            return True
+        fine, fine_vals, value_label, level95 = self._mode_values(view, len(grids))
+        contour_levels = None if level95 is None else [(level95, "95%")]
+        if len(grids) == 1:
+            self.heatmap.show_curve(fine_vals, fine[0], labels[0], subtitle=mode,
+                                    value_label=value_label, contour_levels=contour_levels,
+                                    raw_points=grids[0], best_value=best_pt,
+                                    mark_residual=mark_resid, mark_loaded=mark_loaded, axes=axes)
+            return True
         background_levels = None
         vmin, vmax = float(np.nanmin(fine_vals)), float(np.nanmax(fine_vals))
         if (vmax > vmin) and self.map_contour_on and self.chk_rmsd_contours.GetValue():
             background_levels = list(np.linspace(vmin, vmax, self.map_contour_n + 2)[1:-1])
-
-
-        as_contours = self.chk_rmsd_contours.GetValue()
-        rmsd_cw = float(self.rmsd_contour_width.GetValue())
-        mark_resid, mark_loaded = self._marker_points()
-        self.heatmap.show_results(fine_vals, fine1, fine2, label1, label2,
+        self.heatmap.show_results(fine_vals, fine[0], fine[1], labels[0], labels[1],
                                   contour_levels=contour_levels,
                                   background_levels=background_levels,
-                                  raw_points=(grid1, grid2), subtitle=mode,
+                                  raw_points=(grids[0], grids[1]), subtitle=mode,
                                   half_width=half_width,
-                                  as_contours=as_contours,
-                                  rmsd_contour_width=rmsd_cw,
+                                  as_contours=self.chk_rmsd_contours.GetValue(),
+                                  rmsd_contour_width=float(self.rmsd_contour_width.GetValue()),
                                   value_label=value_label,
-                                  best_value=(x0_fit, y0_fit),
+                                  best_value=best_pt,
                                   bg_contour_color=self.map_contour_color,
                                   bg_contour_width=self.map_contour_width,
                                   mark_residual=mark_resid, 
-                                  mark_loaded=mark_loaded)
+                                  mark_loaded=mark_loaded, axes=axes)
         return True
+
+    def on_iso_level_changed(self, event):
+        # Typed or stepped, the knob's value is the level; the surface is redrawn from the cached results
+        self._iso_level = float(self.iso_level.GetValue()) * self._iso_scale
+        self._refresh_display()
+
+    def _panel_point(self, info, coords):
+        """Full scan point for a picture's coordinates, in scanned-parameter order."""
+        point = dict(zip(info['axes'], coords))
+        return [point[a] for a in range(len(self._last_grids))]
+
     # ------------------------------------------------------------------
     # Heatmap interaction
     # ------------------------------------------------------------------
-    def _on_hover(self, x, y, val):
+    def _on_hover(self, info, coords, val):
+        if self._last_params is None:
+            return
         vtxt = "n/a" if np.isnan(val) else f"{val:.5g}"
-        # One string, built by implicit concatenation across the two lines --
-        # note there is deliberately no comma between them. SetStatusText's
-        # second argument is the field *index* (an int), so a comma here
-        # makes wx read the second piece of text as a field number.
+        point = self._panel_point(info, coords)
+        # One string; SetStatusText's second argument is the field *index*, so the text must not be split across arguments.
         self.statusbar.SetStatusText(
-            f"{self.heatmap.label1} = {x:.5g},  {self.heatmap.label2} = {y:.5g},  "
-            f"{self.heatmap.value_label} = {vtxt}")
+            ",  ".join(f"{self.param_full_label(p)} = {v:.5g}" for p, v in zip(self._last_params, point))
+            + f",  {info['value_label']} = {vtxt}")
 
     def on_toggle_residuals(self, event):
         """Show/hide the residual-map row. While hidden it is not merely
@@ -1724,35 +1948,34 @@ class GridSearchFrame(wx.Frame):
             event.Skip()      # EVT_KILL_FOCUS must keep propagating
         #self._sync_display_controls()
         self._refresh_display()
-        if self._last_click_ij is not None:
-            self._render_residuals(*self._last_click_ij)
+        if self._last_click_idx is not None:
+            self._render_residuals(self._last_click_idx)
 
-    def _on_doubleclick(self, x, y):
+    def _on_doubleclick(self, info, coords):
         if not self._show_residuals:
             return
-        if self._last_grid1 is None or self._last_grid2 is None:
+        if self._last_grids is None:
             return
         if not self._sim_store or self._region_cache is None:
             self.residuals.show_message(
                 "No stored simulations for this scan.")
             return
-        if x is None or y is None:
+        if any(c is None for c in coords):
             return
-        i = int(np.argmin(np.abs(self._last_grid1 - x)))
-        j = int(np.argmin(np.abs(self._last_grid2 - y)))
-        self._render_residuals(i, j)
+        # In 3D the coordinates are those of the clicked scanned-point dot
+        point = self._panel_point(info, coords)
+        self._render_residuals(tuple(int(np.argmin(np.abs(g - v)))
+                                     for g, v in zip(self._last_grids, point)))
         # Move the "residuals shown" marker to the point just picked.
         self._refresh_display()
 
-    def _render_residuals(self, i, j):
-        if self._last_grid1 is None or not self._sim_store or self._region_cache is None:
+    def _render_residuals(self, idx):
+        if self._last_grids is None or not self._sim_store or self._region_cache is None:
             return
-        slot = self._sim_store.get((i, j))
-        v1, v2 = self._last_grid1[i], self._last_grid2[j]
-        label1 = self.param_full_label(self._last_param1)
-        label2 = self.param_full_label(self._last_param2)
-        header = f"{label1} = {v1:.5g},  {label2} = {v2:.5g}"
-        self._last_click_ij = (i, j)
+        slot = self._sim_store.get(idx)
+        header = ",  ".join(f"{self.param_full_label(p)} = {g[i]:.5g}"
+                            for p, g, i in zip(self._last_params, self._last_grids, idx))
+        self._last_click_idx = idx
 
         if slot is None:
             self.residuals.show_message(
@@ -1798,22 +2021,23 @@ class GridSearchFrame(wx.Frame):
             value_label="Normalized RMSD")
         self.statusbar.SetStatusText(f"Residual maps at {header} (normalized).")
 
-    def _on_rightclick(self, x, y, val):
-        if self._last_param1 is None or self._last_param2 is None:
+    def _on_rightclick(self, info, coords, val):
+        if self._last_params is None:
             return
+        point = self._panel_point(info, coords)
         menu = wx.Menu()
         item = menu.Append(wx.ID_ANY, "Load these values into main Sys grid")
-        self.Bind(wx.EVT_MENU, lambda evt, xx=x, yy=y: self._load_into_main(xx, yy), item)
+        self.Bind(wx.EVT_MENU, lambda evt, pt=point: self._load_into_main(pt), item)
         pos = self.heatmap.canvas.ScreenToClient(wx.GetMousePosition())
         self.heatmap.canvas.PopupMenu(menu, pos)
         menu.Destroy()
 
-    def _load_into_main(self, v1, v2):
+    def _load_into_main(self, point):
         if self._running:
             return
         main_params = self.main.tabulated_panel.Sys_param.parameters
         try:
-            for p, v in ((self._last_param1, v1), (self._last_param2, v2)):
+            for p, v in zip(self._last_params, point):
                 if p.get('kind', 'sysleaf') == 'funcvar':
                     # Custom Function-Modifier parameters (r, a, ...) don't
                     # live as a normal Sys leaf -- update the stashed
@@ -1835,8 +2059,8 @@ class GridSearchFrame(wx.Frame):
         self.main.tabulated_panel.Sys_param.SetFromParClean(main_params)
         #self.main.Sys.setFromCtrl(main_params)
         #self.main.runSim()
-        msg = (f"Loaded {self.param_full_label(self._last_param1)}={v1:.5g}, "
-               f"{self.param_full_label(self._last_param2)}={v2:.5g}")
+        msg = "Loaded " + ", ".join(f"{self.param_full_label(p)}={v:.5g}"
+                                    for p, v in zip(self._last_params, point))
         self.on_refresh(None)
         self._refresh_display()
         self.statusbar.SetStatusText(msg)
@@ -1960,7 +2184,8 @@ class GridSearchFrame(wx.Frame):
     # ------------------------------------------------------------------
     # Interpolating the scanned grid, and confidence regions
     # ------------------------------------------------------------------
-    def _interpolate_grid(self, method, grid1, grid2, results, n_out=160):
+    def _interpolate_grid(self, method, grids, results, n_out=160):
+        """Interpolate a scanned array of any dimension onto fine grids, one spline axis at a time."""
         finite = results[np.isfinite(results)]
         if finite.size == 0:
             return None
@@ -1968,25 +2193,20 @@ class GridSearchFrame(wx.Frame):
         sentinel = float(finite.max()) * 2.0 + 1e-9
         filled = np.where(np.isfinite(results), results, sentinel)
 
-        n1, n2 = len(grid1), len(grid2)
-        fine1 = np.linspace(grid1[0], grid1[-1], max(n_out, n1))
-        fine2 = np.linspace(grid2[0], grid2[-1], max(n_out, n2))
-
-        used_method = method
-        if method == 'cubic' and n1 >= 4 and n2 >= 4 and not has_failures:
-            spline = RectBivariateSpline(grid1, grid2, filled, kx=3, ky=3)
-            fine_vals = spline(fine1, fine2)
+        # Cubic needs four points per axis and no failed points; linear always works
+        k = None
+        if method == 'cubic' and min(len(g) for g in grids) >= 4 and not has_failures:
+            k = 3
         elif method == 'linear':
-            used_method = 'linear'
-            interp = RegularGridInterpolator((grid1, grid2), filled, method='linear',
-                                              bounds_error=False, fill_value=None)
-            g1, g2 = np.meshgrid(fine1, fine2, indexing='ij')
-            fine_vals = interp(np.stack([g1.ravel(), g2.ravel()], axis=-1)).reshape(g1.shape)
-        else:
-            used_method = 'none'
-            fine_vals = results
-            fine1, fine2 = grid1, grid2
-        return fine1, fine2, fine_vals, used_method
+            k = 1
+        if k is None:
+            return list(grids), results, 'none'
+        fine_grids = [np.linspace(g[0], g[-1], max(n_out, len(g))) for g in grids]
+        fine_vals = filled
+        for a, (g, fine) in enumerate(zip(grids, fine_grids)):
+            fine_vals = make_interp_spline(g, fine_vals, k=k, axis=a)(fine)
+        return fine_grids, fine_vals, 'cubic' if k == 3 else 'linear'
+
     def pooled_sigma(self, normalized):
         """The measured noise level in the units of whichever fitness
         statistic is on display, as an N-weighted pooled variance over the

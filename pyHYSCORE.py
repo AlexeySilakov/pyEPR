@@ -2975,11 +2975,11 @@ class MainFrame(wx.Frame):
             # reports how far through the series we are, not how many
             # worked, and it must still reach the end if some fail.
             self._sim_progress_step(ii + 1, total)
-    def calcSSR(self, Exp, Sim, Mask, offset):
+    def calcFit(self, Exp, Sim, Mask, criterion, bed=None):
         #Data and Sim must of the same XY
         # Lives in mathfunctions so a grid-search worker process can score a
         # simulation without importing this module (and with it wx).
-        return mf.calcSSR(Exp, Sim, Mask, offset)
+        return mf.calcFit(Exp, Sim, Mask, criterion, bed)
     def diagonalBox(self, axis0, axis1, fmin, fmax, antidiagspan=-1.0):
         """Samples of a 2D spectrum lying inside the 45-degree tilted rectangle
         inscribed in the [fmin, fmax] x [fmin, fmax] window
@@ -3048,7 +3048,7 @@ class MainFrame(wx.Frame):
                 'nalong': L,               # samples behind each of them
                 'nwindow': min(n0, n1)}    # longest diagonal the window holds
     
-    def dataset_region(self, dd, fit_noise):
+    def dataset_region(self, dd):
         """Precalculates dataset's experimental spectrum restricted to its
         [fmin, fmax] x [fmin, fmax] region
         """
@@ -3079,7 +3079,7 @@ class MainFrame(wx.Frame):
         exp_region = expdata[np.ix_(xsel, ysel)]
         # 'null' is this dataset's no-simulation sum of squares:
         null = float(np.sum(exp_region[mask] ** 2))
-        # 'sigma' is this spectrum's per-point noise level
+        # 'sigma' is this spectrum's noise bed height (mean magnitude of empty spectrum, about 1.25 sigma)
         # Eitehr measured on its far high-frequency corner
         # or set by "Noise">0 (dd["noiselevel"] behind the scene) 
         if dd.get('noiselevel', -1.0) <0:
@@ -3087,9 +3087,6 @@ class MainFrame(wx.Frame):
         else:
             sigma = np.max(expdata)*dd['noiselevel']
 
-        offset = float(sigma) if (fit_noise and sigma) else 0.0
-
-        
         region =  {'exp': exp_region,
                 'mask': mask,
                 'n': n_fit,
@@ -3099,12 +3096,11 @@ class MainFrame(wx.Frame):
                 'null': null,
                 'null_rms': float(np.sqrt(null / n_fit)),
                 'sigma': float(sigma) if sigma else None,
-                'offset': offset,
                 }
         dd['region'] = region.copy()
         return region
     def adaptSim(self, Data_x, Data_y, Sim, SimX, SimY):
-        # See calcSSR above -- kept in mathfunctions for the worker's sake.
+        # See calcFit above -- kept in mathfunctions for the worker's sake.
         return mf.adaptSim(Data_x, Data_y, Sim, SimX, SimY)
     
     def calcRMSD(self, norm=True):
